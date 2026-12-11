@@ -1,0 +1,46 @@
+# HTTPScope
+AI-Assisted Security Posture Assessment of HTTPS Traffic.
+
+HTTPScope passively analyzes PCAP/PCAPNG files and authorized local captures. It does not decrypt HTTPS payloads or perform active attacks.
+
+## Requirements
+- macOS, Linux, or Windows
+- Python 3.10+
+- Wireshark/TShark installed and available as `tshark` on PATH
+- On macOS, install Wireshark with `brew install --cask wireshark` or install the official Wireshark package.
+
+## Install
+```bash
+cd httpscope
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+## Run
+```bash
+source .venv/bin/activate
+streamlit run app.py
+```
+
+## Live capture
+Choose an interface in the sidebar and press Start capture. Capture only traffic on networks/devices you own or are authorized to monitor. Stop capture to analyze the resulting PCAPNG.
+
+On macOS/Linux, packet capture may require elevated capture permissions. Prefer configuring Wireshark's supported capture permissions rather than running the entire dashboard as root.
+
+## AI baseline
+Upload one or more representative, known-good PCAP/PCAPNG files in the sidebar and train a baseline. The baseline is stored locally in `models/`. Use captures from the environment you intend to monitor. The model reports statistical deviations; it does not prove malicious activity.
+
+Without a trained baseline, HTTPScope can run an exploratory within-capture outlier analysis when there are enough flows. Such results are explicitly marked as exploratory.
+
+## What can and cannot be observed
+- TLS 1.2 handshakes and some certificate details may be visible in a passive capture.
+- TLS 1.3 encrypts most handshake messages after ServerHello. Certificate details may not be visible without session secrets.
+- QUIC uses TLS 1.3; some metadata is observable, but not all handshake details.
+- A passive PCAP cannot independently validate a certificate against current trust stores, revocation services, or server configuration.
+- SNI may be absent due to Encrypted ClientHello (ECH), capture timing, or protocol visibility.
+- Packet metadata and anomaly scores are evidence for investigation, not proof of compromise.
+
+## Reports
+Export JSON, CSV, and PDF assessment summaries from the dashboard.
