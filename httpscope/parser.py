@@ -204,7 +204,102 @@ def _parse_certificate_pdml(path):
     return certificates
 
 
+
+
+def _is_grease_version(value):
+    try:
+        number = int(str(value), 16)
+        byte = number & 0xff
+        return (number >> 8) == byte and (byte & 0x0f) == 0x0a
+    except (TypeError, ValueError):
+        return False
+
+
+def _extract_tls_field_data(path):
+    result = run([
+        "-r", str(path),
+        "-Y", "tls.handshake.type",
+        "-T", "fields",
+        "-E", "header=n",
+        "-E", "separator=|",
+        "-E", "occurrence=a",
+        "-e", "frame.number",
+        "-e", "tls.handshake.type",
+        "-e", "tls.handshake.extensions_server_name",
+        "-e", "tls.handshake.extensions.supported_version",
+        "-e", "tls.handshake.version",
+        "-e", "tls.record.version",
+    ], timeout=300)
+
+    by_frame = {}
+
+    def values(value):
+        return [
+            item.strip()
+            for item in value.split(",")
+            if item.strip()
+        ]
+
+    for line in result.stdout.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) < 6:
+            continue
+
+        frame, types, sni, supported, handshake, record = parts[:6]
+
+        if not frame:
+            continue
+
+        item = by_frame.setdefault(frame, {
+            "sni": "",
+            "record_versions": [],
+            "legacy_handshake_versions": [],
+            "supported_versions": [],
+            "negotiated_versions": [],
+        })
+
+        handshake_types = values(types)
+        supported_values = values(supported)
+        handshake_values = values(handshake)
+        record_values = values(record)
+
+        if "1" in handshake_types and sni:
+            item["sni"] = sni
+
+        item["record_versions"].extend(record_values)
+
+        if handshake_values:
+            item["legacy_handshake_versions"].extend(handshake_values)
+
+        item["supported_versions"].extend(supported_values)
+
+        # Only ServerHello identifies the selected protocol version.
+        if "2" in handshake_types:
+            selected = [
+                version for version in supported_values
+                if not _is_grease_version(version)
+            ]
+
+            if not selected:
+                selected = handshake_values
+
+            item["negotiated_versions"].extend(selected)
+
+    for item in by_frame.values():
+        for key in (
+            "record_versions",
+            "legacy_handshake_versions",
+            "supported_versions",
+            "negotiated_versions",
+        ):
+            item[key] = list(dict.fromkeys(item[key]))
+
+    return by_frame
+
+
+
 def parse_capture(path):
+    tls_field_data_by_frame = _extract_tls_field_data(path)
     path = Path(path)
 
     if not path.exists() or path.stat().st_size == 0:
@@ -252,16 +347,24 @@ def parse_capture(path):
 
         flow = " ↔ ".join(flow_key) if any(flow_key) else "Unknown flow"
 
-        sni = _first_field(layers, "tls.handshake.extensions_server_name")
+        frame_number = _first_field(layers, "frame.number")
+        tls_field_data = tls_field_data_by_frame.get(frame_number, {})
 
-        tls_versions = []
-        for field in (
-            "tls.record.version",
-            "tls.handshake.version",
-            "tls.handshake.extensions.supported_version",
-        ):
-            tls_versions.extend(_field_values(layers, field))
-        tls_versions = list(dict.fromkeys(tls_versions))
+        sni = (
+            tls_field_data.get("sni")
+            or _first_field(layers, "tls.handshake.extensions_server_name")
+        )
+
+        record_versions = tls_field_data.get("record_versions", [])
+        legacy_handshake_versions = tls_field_data.get(
+            "legacy_handshake_versions", []
+        )
+        supported_versions = tls_field_data.get("supported_versions", [])
+        negotiated_versions = tls_field_data.get("negotiated_versions", [])
+
+        # Keep the existing versions field for compatibility, but make it
+        # contain negotiated versions only.
+        tls_versions = negotiated_versions
 
         ciphers = _field_values(layers, "tls.handshake.ciphersuite")
         alpn = _field_values(layers, "tls.handshake.extensions_alpn_str")
@@ -308,6 +411,10 @@ def parse_capture(path):
                 "dst": dst,
                 "sni": sni,
                 "versions": tls_versions,
+                "negotiated_versions": negotiated_versions,
+                "record_versions": record_versions,
+                "legacy_handshake_versions": legacy_handshake_versions,
+                "supported_versions": supported_versions,
                 "ciphers": ciphers,
                 "alpn": alpn,
                 "groups": groups,
@@ -409,6 +516,7 @@ def parse_capture(path):
 
     return {
         "rows": rows,
+        "packets": rows,
         "flows": flow_rows,
         "tls_events": tls_events,
         "certificates": certificates,
