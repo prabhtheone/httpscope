@@ -1,8 +1,13 @@
+
 import json
 import xml.etree.ElementTree as ET
 from datetime import datetime
 import re
 from pathlib import Path
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import (
+    rsa, ec, dsa, ed25519, ed448
+)
 
 from httpscope.tshark import run
 
@@ -95,6 +100,15 @@ def _port(layers, direction):
     return ""
 
 
+def _transport(layers):
+    protocols = _first(layers, "frame.protocols").lower().split(":")
+    if "tcp" in protocols:
+        return "TCP"
+    if "udp" in protocols:
+        return "UDP"
+    return "OTHER"
+
+
 def _protocol(layers):
     if "quic" in layers:
         return "QUIC"
@@ -150,6 +164,151 @@ def _pdml_time(element, name):
         value = _pdml_field(field, "x509af.generalizedTime")
     return value.get("show", "") if value is not None else ""
 
+def _crypto_certificate_fields(der_bytes):
+    try:
+        cert = x509.load_der_x509_certificate(der_bytes)
+        public_key = cert.public_key()
+
+        public_key_algorithm = type(public_key).__name__
+        public_key_size = getattr(public_key, "key_size", None)
+
+        curve = None
+        if isinstance(public_key, ec.EllipticCurvePublicKey):
+            curve = public_key.curve.name
+
+        san_dns = []
+        san_ip = []
+
+        try:
+            san = cert.extensions.get_extension_for_class(
+                x509.SubjectAlternativeName
+            ).value
+
+            san_dns = [
+                name.lower().rstrip(".")
+                for name in san.get_values_for_type(x509.DNSName)
+            ]
+
+            san_ip = [
+                str(address)
+                for address in san.get_values_for_type(x509.IPAddress)
+            ]
+        except x509.ExtensionNotFound:
+            pass
+
+        is_ca = None
+        try:
+            constraints = cert.extensions.get_extension_for_class(
+                x509.BasicConstraints
+            ).value
+            is_ca = constraints.ca
+        except x509.ExtensionNotFound:
+            pass
+
+        key_usage = []
+        try:
+            usage = cert.extensions.get_extension_for_class(
+                x509.KeyUsage
+            ).value
+
+            for name in (
+                "digital_signature",
+                "content_commitment",
+                "key_encipherment",
+                "data_encipherment",
+                "key_agreement",
+                "key_cert_sign",
+                "crl_sign",
+            ):
+                if getattr(usage, name, False):
+                    key_usage.append(name)
+        except x509.ExtensionNotFound:
+            pass
+
+        extended_key_usage = []
+        try:
+            eku = cert.extensions.get_extension_for_class(
+                x509.ExtendedKeyUsage
+            ).value
+            extended_key_usage = [oid.dotted_string for oid in eku]
+        except x509.ExtensionNotFound:
+            pass
+
+        return {
+            "crypto_parsed": True,
+            "crypto_public_key_algorithm": public_key_algorithm,
+            "crypto_public_key_size": public_key_size,
+            "crypto_public_key_curve": curve,
+            "crypto_signature_algorithm": cert.signature_algorithm_oid.dotted_string,
+            "crypto_subject_alt_names": san_dns,
+            "crypto_ip_subject_alt_names": san_ip,
+            "crypto_is_ca": is_ca,
+            "crypto_key_usage": key_usage,
+            "crypto_extended_key_usage": extended_key_usage,
+        }
+
+    except Exception:
+        return {"crypto_parsed": False}
+
+
+
+def _raw_certificates_by_frame(path):
+    result = run([
+        "-r", str(path),
+        "-Y", "tls.handshake.type == 11",
+        "-T", "fields",
+        "-E", "separator=/t",
+        "-E", "occurrence=a",
+        "-E", "aggregator=,",
+        "-e", "frame.number",
+        "-e", "@tls.handshake.certificate",
+    ], timeout=300)
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            result.stderr.strip() or "Raw certificate extraction failed."
+        )
+
+    raw_output = result.stdout or ""
+
+    if isinstance(raw_output, bytes):
+        raw_output = raw_output.decode("utf-8", errors="replace")
+
+    certificates = {}
+
+    for line in raw_output.splitlines():
+        parts = line.split("\t", 1)
+
+        if len(parts) != 2:
+            continue
+
+        frame_text, raw_values = parts
+
+        try:
+            frame_number = int(frame_text.strip())
+        except ValueError:
+            continue
+
+        frame_certs = []
+
+        for raw_value in raw_values.split(","):
+            hex_value = re.sub(
+                r"[^0-9a-fA-F]", "", raw_value.strip()
+            )
+
+            if not hex_value or len(hex_value) % 2:
+                continue
+
+            try:
+                frame_certs.append(bytes.fromhex(hex_value))
+            except ValueError:
+                continue
+
+        if frame_certs:
+            certificates[frame_number] = frame_certs
+
+    return certificates
+
 
 def _certificates(path):
     result = run([
@@ -163,14 +322,18 @@ def _certificates(path):
     except ET.ParseError as exc:
         raise RuntimeError("Invalid certificate PDML returned by TShark.") from exc
 
+    raw_by_frame = _raw_certificates_by_frame(path)
     output = []
+
     for packet in root.findall("packet"):
         frame = _pdml_field(packet, "frame.number")
         frame_number = frame.get("show", "") if frame is not None else ""
+        certificate_index = 0
 
         for cert in packet.iter("field"):
             if cert.get("name") != "tls.handshake.certificate":
                 continue
+
             signed = _pdml_field(cert, "x509af.signedCertificate_element")
             if signed is None:
                 continue
@@ -187,8 +350,32 @@ def _certificates(path):
             if "(" in sig_name and sig_name.endswith(")"):
                 sig_name = sig_name.split("(", 1)[1][:-1]
 
-            output.append({
+            subject_alt_names = []
+            for field in signed.iter("field"):
+                if field.get("name") != "x509ce.dNSName":
+                    continue
+
+                dns_name = (field.get("show") or field.get("showname") or "").strip()
+                if dns_name.lower().startswith("dns name:"):
+                    dns_name = dns_name.split(":", 1)[1].strip()
+
+                dns_name = dns_name.rstrip(".").lower()
+                if dns_name and dns_name not in subject_alt_names:
+                    subject_alt_names.append(dns_name)
+
+            
+            der_list = raw_by_frame.get(int(frame_number), [])
+
+            der_bytes = (
+                der_list[certificate_index]
+                if certificate_index < len(der_list)
+                else None
+            )
+
+            record = {
                 "frame_number": frame_number,
+                "certificate_index": certificate_index,
+                "subject_alt_names": subject_alt_names,
                 "serial_number": serial.get("showname", "").split(": ", 1)[-1] if serial is not None else "",
                 "subject": _pdml_dn(signed, "x509af.subject"),
                 "issuer": _pdml_dn(signed, "x509af.issuer"),
@@ -196,7 +383,21 @@ def _certificates(path):
                 "not_after": _pdml_time(signed, "x509af.notAfter"),
                 "signature_algorithm": sig_name,
                 "public_key_algorithm": algorithm.get("showname", "").split(": ", 1)[-1] if algorithm is not None else "",
-            })
+            }
+
+            if der_bytes:
+                crypto_fields = _crypto_certificate_fields(der_bytes)
+                record.update(crypto_fields)
+
+                if crypto_fields.get("crypto_parsed"):
+                    record["subject_alt_names"] = (
+                        crypto_fields["crypto_subject_alt_names"]
+                    )
+
+            output.append(record)
+
+            certificate_index += 1
+
     return output
 
 
@@ -244,6 +445,8 @@ def _tls_fields(path):
             "record_versions": [],
             "legacy_handshake_versions": [],
             "ciphers": [],
+            "offered_ciphers": [],
+            "selected_ciphers": [],
             "alpn": [],
             "groups": [],
             "key_share_groups": [],
@@ -263,7 +466,20 @@ def _tls_fields(path):
         item["supported_versions"].extend(supported)
         item["legacy_handshake_versions"].extend(handshake)
         item["record_versions"].extend(split(data["tls.record.version"]))
-        item["ciphers"].extend(split(data["tls.handshake.ciphersuite"]))
+        cipher_values = split(data["tls.handshake.ciphersuite"])
+
+        # Keep the complete observed inventory for compatibility.
+        item["ciphers"].extend(cipher_values)
+
+        # ClientHello lists offered suites; ServerHello selects one suite.
+        if "1" in types:
+            item["offered_ciphers"].extend(cipher_values)
+
+        if "2" in types:
+            item["selected_ciphers"].extend(
+                x for x in cipher_values if not _grease(x)
+            )
+
         item["alpn"].extend(split(data["tls.handshake.extensions_alpn_str"]))
         item["groups"].extend(split(data["tls.handshake.extensions_supported_group"]))
         item["key_share_groups"].extend(split(data["tls.handshake.extensions_key_share_group"]))
@@ -355,6 +571,8 @@ def parse_capture(path):
             f"{dst}:{dport}" if dst else "",
         ))
         flow_key = " ↔ ".join(endpoints) if any(endpoints) else "Unknown flow"
+        for certificate in certs_by_frame.get(frame, []):
+            certificate["flow"] = flow_key
 
         tls = tls_by_frame.get(frame, {})
         sni = tls.get("sni") or _first(layers, "tls.handshake.extensions_server_name")
@@ -375,7 +593,9 @@ def parse_capture(path):
             "timestamp": timestamp, "frame_number": frame,
             "length": length, "src": src, "dst": dst,
             "srcport": sport, "dstport": dport,
-            "protocol": protocol, "flow": flow_key, "sni": sni,
+            "protocol": protocol,
+            "transport": _transport(layers),
+            "flow": flow_key, "sni": sni,
             "tls_versions": ", ".join(tls.get("negotiated_versions", [])),
             "ciphers": ", ".join(tls.get("ciphers", [])),
             "alpn": ", ".join(tls.get("alpn", [])),
@@ -393,6 +613,7 @@ def parse_capture(path):
             event = dict(tls)
             event.update({
                 "timestamp": timestamp,
+                "flow": flow_key,
                 "frame_number": frame,
                 "src": src, "dst": dst, "sni": sni,
                 "certificates": certs_by_frame.get(frame, []),
@@ -410,6 +631,7 @@ def parse_capture(path):
             "tcp_retransmissions": 0, "tcp_resets": 0,
             "tcp_syn_packets": 0, "tcp_fin_packets": 0,
             "syn_pairs": set(), "syn_ack_pairs": set(),
+            "transports": set(),
             "client_ip": "", "client_port": "",
             "server_ip": "", "server_port": "",
             "role_status": "unknown", "role_confidence": "none",
@@ -424,6 +646,7 @@ def parse_capture(path):
         })
         flow["packets"] += 1
         flow["bytes"] += row["length"]
+        flow["transports"].add(row["transport"])
         if row["timestamp"] > 0:
             flow["first_seen"] = min(
                 flow["first_seen"] or row["timestamp"], row["timestamp"]
@@ -488,6 +711,16 @@ def parse_capture(path):
         total = flow["bytes"]
         flow_rows.append({
             "flow": flow["flow"],
+            "endpoint_a": flow["flow"].split(" ↔ ", 1)[0],
+            "endpoint_b": (
+                flow["flow"].split(" ↔ ", 1)[1]
+                if " ↔ " in flow["flow"] else ""
+            ),
+            "transport": (
+                next(iter(flow["transports"]))
+                if len(flow["transports"]) == 1
+                else "MIXED" if flow["transports"] else "OTHER"
+            ),
             "client_ip": flow["client_ip"],
             "client_port": flow["client_port"],
             "server_ip": flow["server_ip"],

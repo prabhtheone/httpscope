@@ -1,0 +1,1720 @@
+
+
+==========================================================================================
+FILE: app.py
+==========================================================================================
+import json
+import time
+from pathlib import Path
+import pandas as pd
+import streamlit as st
+from config import CAPTURE_DIR, MAX_UPLOAD_MB
+from httpscope.tshark import interfaces, version
+from httpscope.capture import start_capture, new_capture_path
+from httpscope.parser import parse_capture
+from httpscope.assessment import assess
+from httpscope.ml import analyze as ml_analyze, train_baseline
+from httpscope.report import pdf_report
+
+st.set_page_config(page_title="HTTPScope", page_icon="🛡️", layout="wide")
+st.markdown("""
+<style>
+.stApp {background:#080d18;color:#e8eef9}
+.block-container {padding-top:1.5rem;max-width:1500px}
+[data-testid="stMetric"] {background:#111b2d;border:1px solid #253650;padding:16px;border-radius:14px}
+.scope-card {background:#111b2d;border:1px solid #253650;border-radius:14px;padding:18px}
+.small-muted {color:#94a3b8;font-size:0.85rem}
+</style>
+""", unsafe_allow_html=True)
+
+if "capture_process" not in st.session_state:
+    st.session_state.capture_process = None
+if "capture_path" not in st.session_state:
+    st.session_state.capture_path = None
+if "result" not in st.session_state:
+    st.session_state.result = None
+
+st.title("🛡️ HTTPScope")
+st.caption("AI-Assisted Security Posture Assessment of HTTPS Traffic")
+st.warning("Passive analysis only. Analyze traffic you own or are authorized to monitor. HTTPScope does not decrypt application payloads or prove that an observed anomaly is an attack.")
+
+with st.sidebar:
+    st.header("Traffic acquisition")
+    try:
+        st.caption(version())
+        ifaces = interfaces()
+    except Exception as e:
+        ifaces = []
+        st.error(str(e))
+    selected_interface = st.selectbox("Capture interface", ifaces, disabled=not ifaces)
+    running = st.session_state.capture_process is not None and st.session_state.capture_process.poll() is None
+    if not running:
+        if st.button("▶ Start passive capture", use_container_width=True, disabled=not bool(ifaces)):
+            path = new_capture_path(CAPTURE_DIR)
+            try:
+                st.session_state.capture_process = start_capture(selected_interface, path)
+                st.session_state.capture_path = path
+                st.success(f"Capturing to {path.name}")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Capture could not start: {e}")
+    else:
+        st.success("Capture is running")
+        if st.button("■ Stop capture", type="primary", use_container_width=True):
+            proc = st.session_state.capture_process
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except Exception:
+                proc.kill()
+            st.session_state.capture_process = None
+            st.success("Capture stopped. Select the saved capture below to analyze it.")
+            st.rerun()
+    st.divider()
+    st.header("AI baseline")
+    baseline_files = st.file_uploader("Known-good baseline PCAP/PCAPNG files", type=["pcap","pcapng"], accept_multiple_files=True, key="baseline_upload")
+    if st.button("Train local baseline", use_container_width=True, disabled=not baseline_files):
+        with st.spinner("Parsing baseline captures and training IsolationForest..."):
+            try:
+                parsed = []
+                for f in baseline_files:
+                    tmp = CAPTURE_DIR / f"baseline_{Path(f.name).name}"
+                    tmp.write_bytes(f.getvalue())
+                    parsed.append(parse_capture(tmp))
+                    tmp.unlink(missing_ok=True)
+                count = train_baseline(parsed)
+                st.success(f"Baseline trained on {count} flows.")
+            except Exception as e:
+                st.error(f"Baseline training failed: {e}")
+
+st.subheader("Analyze network traffic")
+uploaded = st.file_uploader("Upload PCAP or PCAPNG", type=["pcap","pcapng"], help=f"Maximum upload size: {MAX_UPLOAD_MB} MB")
+capture_path = st.session_state.capture_path
+if capture_path and Path(capture_path).exists():
+    st.info(f"Latest local capture: {Path(capture_path).name}")
+    use_capture = st.button("Analyze latest live capture")
+else:
+    use_capture = False
+
+if st.button("Run security assessment", type="primary", disabled=not uploaded and not use_capture):
+    try:
+        with st.spinner("Dissecting packets and assessing HTTPS posture..."):
+            if use_capture:
+                source = Path(capture_path)
+            else:
+                if len(uploaded.getvalue()) > MAX_UPLOAD_MB * 1024 * 1024:
+                    raise ValueError(f"File exceeds {MAX_UPLOAD_MB} MB limit.")
+                source = CAPTURE_DIR / Path(uploaded.name).name
+                source.write_bytes(uploaded.getvalue())
+            parsed = parse_capture(source)
+            assessment = assess(parsed)
+            ml = ml_analyze(parsed["flows"])
+            st.session_state.result = {
+                "filename": source.name, "summary": parsed["summary"],
+                "assessment": assessment, "ml": ml,
+                "flows": parsed["flows"], "packets": parsed["packets"],
+                "tls_events": parsed["tls_events"], "dns_queries": parsed["dns_queries"],
+            }
+    except Exception as e:
+        st.error(f"Assessment failed: {e}")
+
+result = st.session_state.result
+if result:
+    st.divider()
+    st.subheader("Assessment overview")
+    s = result["summary"]
+    c1,c2,c3,c4 = st.columns(4)
+    c1.metric("Packets", f"{s['packet_count']:,}")
+    c2.metric("Flows", f"{s['flow_count']:,}")
+    c3.metric("TLS events", f"{s['tls_event_count']:,}")
+    c4.metric("DNS names", f"{s['dns_query_count']:,}")
+    findings = result["assessment"]["findings"]
+    severity_counts = {sev: sum(f["severity"] == sev for f in findings) for sev in ["Critical","High","Medium","Low","Info"]}
+    st.subheader("Security posture findings")
+    risk_col, posture_col = st.columns([1, 3])
+    risk_col.metric("Rule-based risk score", f"{result['assessment']['risk_score']}/100")
+    posture_col.metric("Observed posture", result['assessment']['posture'])
+    mcols = st.columns(5)
+    for col, sev in zip(mcols, severity_counts):
+        col.metric(sev, severity_counts[sev])
+    if findings:
+        for f in findings:
+            with st.expander(f"{f['severity']} · {f['id']} · {f['title']}", expanded=f["severity"] in ("Critical","High")):
+                st.write("**Evidence:**", f["evidence"])
+                st.write("**Recommendation:**", f["recommendation"])
+                st.caption(f"Confidence: {f['confidence']} · Source: {f['source']}")
+    else:
+        st.success("No configured rule findings were triggered. This is not proof that the traffic is secure.")
+    st.subheader("Observed TLS / PKI metadata")
+    obs = result["assessment"]["observed"]
+    st.json(obs)
+    st.subheader("AI behavioural analysis")
+    ml = result["ml"]
+    st.info(ml.get("note", ml.get("message", "ML analysis unavailable.")))
+    if ml.get("status") == "complete":
+        st.metric("Flagged anomalous flows", ml["anomaly_count"])
+        if ml["anomalies"]:
+            st.dataframe(pd.DataFrame(ml["anomalies"]), use_container_width=True)
+    st.subheader("Traffic flows")
+    if result["flows"]:
+        st.dataframe(pd.DataFrame(result["flows"]), use_container_width=True)
+    st.subheader("DNS queries")
+    st.write(result["dns_queries"] or "No DNS query names observed.")
+    st.subheader("Packet metadata")
+    st.dataframe(pd.DataFrame(result["packets"]).head(2000), use_container_width=True)
+    st.subheader("Export assessment")
+    st.download_button("Download JSON report", json.dumps(result, indent=2, default=str), file_name="httpscope_assessment.json", mime="application/json")
+    st.download_button("Download flows CSV", pd.DataFrame(result["flows"]).to_csv(index=False), file_name="httpscope_flows.csv", mime="text/csv")
+    st.download_button("Download findings CSV", pd.DataFrame(findings).to_csv(index=False), file_name="httpscope_findings.csv", mime="text/csv")
+    st.download_button("Download PDF report", pdf_report(result), file_name="httpscope_assessment.pdf", mime="application/pdf")
+else:
+    st.markdown('<div class="scope-card"><h3>Ready for traffic analysis</h3><p class="small-muted">Upload a capture or start an authorized passive capture. HTTPScope will extract observable metadata, assess configured security indicators and provide evidence-based findings.</p></div>', unsafe_allow_html=True)
+
+
+==========================================================================================
+FILE: config.py
+==========================================================================================
+from pathlib import Path
+import os
+BASE_DIR = Path(__file__).resolve().parent
+CAPTURE_DIR = BASE_DIR / "captures"
+MODEL_DIR = BASE_DIR / "models"
+MAX_UPLOAD_MB = int(os.getenv("HTTPSCOPE_MAX_UPLOAD_MB", "100"))
+TShARK = os.getenv("HTTPSCOPE_TSHARK", "tshark")
+CAPTURE_DIR.mkdir(exist_ok=True)
+MODEL_DIR.mkdir(exist_ok=True)
+BASELINE_PATH = MODEL_DIR / "httpscope_baseline.joblib"
+
+
+==========================================================================================
+FILE: httpscope/parser.py
+==========================================================================================
+
+import json
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+from httpscope.tshark import run
+
+
+def _walk(obj):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            yield key, value
+            yield from _walk(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _walk(item)
+
+
+def _field_values(layers, field):
+    results = []
+
+    for key, value in _walk(layers):
+        if key == field:
+            values = value if isinstance(value, list) else [value]
+            results.extend(
+                str(item)
+                for item in values
+                if item not in (None, "")
+            )
+
+    return list(dict.fromkeys(results))
+
+
+def _first_field(layers, field, default=""):
+    values = _field_values(layers, field)
+    return values[0] if values else default
+
+
+def _timestamp(layers):
+    value = _first_field(layers, "frame.time_epoch")
+
+    if not value:
+        return 0.0
+
+    try:
+        return float(value)
+    except ValueError:
+        try:
+            value = value.replace("Z", "+00:00")
+
+            # Python 3.9 compatibility: limit fractional seconds to 6 digits.
+            if "." in value:
+                prefix, remainder = value.split(".", 1)
+                fraction = remainder[:remainder.find("+")] if "+" in remainder else remainder
+                timezone_part = remainder[len(fraction):]
+                value = prefix + "." + fraction[:6].ljust(6, "0") + timezone_part
+
+            parsed = datetime.fromisoformat(value)
+            return parsed.timestamp()
+
+        except (ValueError, OverflowError):
+            return 0.0
+
+def _protocol(layers):
+    # QUIC carries TLS internally, so classify QUIC first.
+    if "quic" in layers:
+        return "QUIC"
+
+    if "tls" in layers:
+        return "TLS"
+
+    protocols = _first_field(layers, "frame.protocols").lower().split(":")
+
+    for candidate in ("http2", "http", "dns", "tcp", "udp"):
+        if candidate in protocols:
+            return candidate.upper()
+
+    return "OTHER"
+
+
+def _endpoint(layers, direction):
+    for field in (f"ip.{direction}", f"ipv6.{direction}", f"eth.{direction}"):
+        value = _first_field(layers, field)
+        if value:
+            return value
+    return ""
+
+
+def _port(layers, direction):
+    for field in (f"tcp.{direction}port", f"udp.{direction}port"):
+        value = _first_field(layers, field)
+        if value:
+            return value
+    return ""
+
+
+def _to_float(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+
+def _pdml_field(element, name):
+    return next(
+        (field for field in element.iter("field")
+         if field.get("name") == name),
+        None
+    )
+
+
+def _pdml_dn(element, name):
+    field = _pdml_field(element, name)
+    if field is None:
+        return ""
+
+    rdn = next(
+        (item for item in field.iter("field")
+         if item.get("name", "").endswith(".rdnSequence")),
+        None
+    )
+    if rdn is None:
+        return ""
+
+    text = rdn.get("showname", "")
+    if "(" in text and text.endswith(")"):
+        return text.split("(", 1)[1][:-1]
+    return text
+
+
+def _pdml_time(element, name):
+    field = _pdml_field(element, name)
+    if field is None:
+        return ""
+
+    value = _pdml_field(field, "x509af.utcTime")
+    return value.get("show", "") if value is not None else ""
+
+
+def _parse_certificate_pdml(path):
+    result = run([
+        "-r", str(path),
+        "-Y", "tls.handshake.type == 11",
+        "-T", "pdml"
+    ], timeout=300)
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            result.stderr.strip() or "TShark certificate PDML extraction failed."
+        )
+
+    try:
+        root = ET.fromstring(result.stdout or "<pdml/>")
+    except ET.ParseError as exc:
+        raise RuntimeError("TShark returned invalid certificate PDML.") from exc
+
+    certificates = []
+
+    for packet in root.findall("packet"):
+        frame = _pdml_field(packet, "frame.number")
+        frame_number = frame.get("show", "") if frame is not None else ""
+
+        for cert in packet.iter("field"):
+            if cert.get("name") != "tls.handshake.certificate":
+                continue
+
+            signed = _pdml_field(cert, "x509af.signedCertificate_element")
+            if signed is None:
+                continue
+
+            serial = _pdml_field(signed, "x509af.serialNumber")
+            signature = _pdml_field(signed, "x509af.signature_element")
+            version = _pdml_field(signed, "x509af.version")
+
+            algorithm = None
+            public_key = _pdml_field(
+                signed, "x509af.subjectPublicKeyInfo_element"
+            )
+            if public_key is not None:
+                algorithm = _pdml_field(
+                    public_key, "x509af.algorithm.id"
+                )
+
+            signature_name = ""
+            if signature is not None:
+                signature_name = signature.get("showname", "")
+                if "(" in signature_name and signature_name.endswith(")"):
+                    signature_name = signature_name.split("(", 1)[1][:-1]
+
+            certificates.append({
+                "frame_number": frame_number,
+                "version": version.get("showname", "") if version is not None else "",
+                "serial_number": serial.get("showname", "").split(": ", 1)[-1] if serial is not None else "",
+                "subject": _pdml_dn(signed, "x509af.subject"),
+                "issuer": _pdml_dn(signed, "x509af.issuer"),
+                "not_before": _pdml_time(signed, "x509af.notBefore"),
+                "not_after": _pdml_time(signed, "x509af.notAfter"),
+                "signature_algorithm": signature_name,
+                "public_key_algorithm": algorithm.get("showname", "").split(": ", 1)[-1] if algorithm is not None else "",
+            })
+
+    return certificates
+
+
+
+
+def _is_grease_version(value):
+    try:
+        number = int(str(value), 16)
+        byte = number & 0xff
+        return (number >> 8) == byte and (byte & 0x0f) == 0x0a
+    except (TypeError, ValueError):
+        return False
+
+
+def _extract_tls_field_data(path):
+    result = run([
+        "-r", str(path),
+        "-Y", "tls.handshake.type",
+        "-T", "fields",
+        "-E", "header=n",
+        "-E", "separator=|",
+        "-E", "occurrence=a",
+        "-e", "frame.number",
+        "-e", "tls.handshake.type",
+        "-e", "tls.handshake.extensions_server_name",
+        "-e", "tls.handshake.extensions.supported_version",
+        "-e", "tls.handshake.version",
+        "-e", "tls.record.version",
+    ], timeout=300)
+
+    by_frame = {}
+
+    def values(value):
+        return [
+            item.strip()
+            for item in value.split(",")
+            if item.strip()
+        ]
+
+    for line in result.stdout.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) < 6:
+            continue
+
+        frame, types, sni, supported, handshake, record = parts[:6]
+
+        if not frame:
+            continue
+
+        item = by_frame.setdefault(frame, {
+            "sni": "",
+            "record_versions": [],
+            "legacy_handshake_versions": [],
+            "supported_versions": [],
+            "negotiated_versions": [],
+        })
+
+        handshake_types = values(types)
+        supported_values = values(supported)
+        handshake_values = values(handshake)
+        record_values = values(record)
+
+        if "1" in handshake_types and sni:
+            item["sni"] = sni
+
+        item["record_versions"].extend(record_values)
+
+        if handshake_values:
+            item["legacy_handshake_versions"].extend(handshake_values)
+
+        item["supported_versions"].extend(supported_values)
+
+        # Only ServerHello identifies the selected protocol version.
+        if "2" in handshake_types:
+            selected = [
+                version for version in supported_values
+                if not _is_grease_version(version)
+            ]
+
+            if not selected:
+                selected = handshake_values
+
+            item["negotiated_versions"].extend(selected)
+
+    for item in by_frame.values():
+        for key in (
+            "record_versions",
+            "legacy_handshake_versions",
+            "supported_versions",
+            "negotiated_versions",
+        ):
+            item[key] = list(dict.fromkeys(item[key]))
+
+    return by_frame
+
+
+
+def parse_capture(path):
+    tls_field_data_by_frame = _extract_tls_field_data(path)
+    path = Path(path)
+
+    if not path.exists() or path.stat().st_size == 0:
+        raise ValueError("Capture file is missing or empty.")
+
+    result = run(["-r", str(path), "-T", "json"], timeout=300)
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            result.stderr.strip() or "TShark could not parse this capture."
+        )
+
+    try:
+        packets = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("TShark returned invalid JSON.") from exc
+
+    certificates = _parse_certificate_pdml(path)
+    certificates_by_frame = {}
+    for certificate in certificates:
+        certificates_by_frame.setdefault(
+            certificate["frame_number"], []
+        ).append(certificate)
+
+    rows = []
+    dns_queries = []
+    tls_events = []
+
+    for packet in packets:
+        layers = packet.get("_source", {}).get("layers", {})
+
+        timestamp = _timestamp(layers)
+        length = int(_to_float(_first_field(layers, "frame.len")))
+
+        src = _endpoint(layers, "src")
+        dst = _endpoint(layers, "dst")
+        sport = _port(layers, "src")
+        dport = _port(layers, "dst")
+
+        protocol = _protocol(layers)
+
+        endpoint_a = f"{src}:{sport}" if src else ""
+        endpoint_b = f"{dst}:{dport}" if dst else ""
+        flow_key = tuple(sorted((endpoint_a, endpoint_b)))
+
+        flow = " ↔ ".join(flow_key) if any(flow_key) else "Unknown flow"
+
+        frame_number = _first_field(layers, "frame.number")
+        tls_field_data = tls_field_data_by_frame.get(frame_number, {})
+
+        sni = (
+            tls_field_data.get("sni")
+            or _first_field(layers, "tls.handshake.extensions_server_name")
+        )
+
+        record_versions = tls_field_data.get("record_versions", [])
+        legacy_handshake_versions = tls_field_data.get(
+            "legacy_handshake_versions", []
+        )
+        supported_versions = tls_field_data.get("supported_versions", [])
+        negotiated_versions = tls_field_data.get("negotiated_versions", [])
+
+        # Keep the existing versions field for compatibility, but make it
+        # contain negotiated versions only.
+        tls_versions = negotiated_versions
+
+        ciphers = _field_values(layers, "tls.handshake.ciphersuite")
+        alpn = _field_values(layers, "tls.handshake.extensions_alpn_str")
+
+        groups = _field_values(
+            layers, "tls.handshake.extensions_supported_group"
+        )
+
+        sigalgs = _field_values(
+            layers, "tls.handshake.sig_hash_alg"
+        )
+
+        handshake_types = _field_values(
+            layers, "tls.handshake.type"
+        )
+
+        cert_metadata = {
+            "subject": _field_values(layers, "x509af.subject"),
+            "issuer": _field_values(layers, "x509af.issuer"),
+            "not_before": _field_values(layers, "x509af.notBefore"),
+            "not_after": _field_values(layers, "x509af.notAfter"),
+            "serial_number": _field_values(layers, "x509af.serialNumber"),
+        }
+        cert_metadata = {
+            key: value for key, value in cert_metadata.items() if value
+        }
+
+        dns = _field_values(layers, "dns.qry.name")
+        dns_queries.extend(dns)
+
+        has_tls_data = (
+            protocol == "TLS" or any(
+                key.startswith("tls") for key in layers
+            )
+        )
+
+        if has_tls_data:
+            frame_number = _first_field(layers, "frame.number")
+            tls_events.append({
+                "timestamp": timestamp,
+                "frame_number": frame_number,
+                "certificates": certificates_by_frame.get(frame_number, []),
+                "src": src,
+                "dst": dst,
+                "sni": sni,
+                "versions": tls_versions,
+                "negotiated_versions": negotiated_versions,
+                "record_versions": record_versions,
+                "legacy_handshake_versions": legacy_handshake_versions,
+                "supported_versions": supported_versions,
+                "ciphers": ciphers,
+                "alpn": alpn,
+                "groups": groups,
+                "signature_algorithms": sigalgs,
+                "handshake_types": handshake_types,
+                "certificate_metadata": cert_metadata,
+            })
+
+        rows.append({
+            "timestamp": timestamp,
+            "length": length,
+            "src": src,
+            "dst": dst,
+            "srcport": sport,
+            "dstport": dport,
+            "protocol": protocol,
+            "flow": flow,
+            "sni": sni,
+            "tls_versions": ", ".join(tls_versions),
+            "ciphers": ", ".join(ciphers),
+            "alpn": ", ".join(alpn),
+            "dns": ", ".join(dns),
+        })
+
+    flows = {}
+
+    for row in rows:
+        key = row["flow"]
+
+        flow = flows.setdefault(key, {
+            "flow": key,
+            "packets": 0,
+            "bytes": 0,
+            "first_seen": row["timestamp"],
+            "last_seen": row["timestamp"],
+            "tls_packets": 0,
+            "dns_packets": 0,
+            "sni": set(),
+            "versions": set(),
+            "ciphers": set(),
+        })
+
+        flow["packets"] += 1
+        flow["bytes"] += row["length"]
+
+        if row["timestamp"] > 0:
+            if flow["first_seen"] <= 0:
+                flow["first_seen"] = row["timestamp"]
+            else:
+                flow["first_seen"] = min(
+                    flow["first_seen"], row["timestamp"]
+                )
+
+            flow["last_seen"] = max(
+                flow["last_seen"], row["timestamp"]
+            )
+
+        if row["protocol"] == "TLS":
+            flow["tls_packets"] += 1
+
+        if row["protocol"] == "DNS":
+            flow["dns_packets"] += 1
+
+        if row["sni"]:
+            flow["sni"].add(row["sni"])
+
+        flow["versions"].update(
+            x for x in row["tls_versions"].split(", ") if x
+        )
+        flow["ciphers"].update(
+            x for x in row["ciphers"].split(", ") if x
+        )
+
+    flow_rows = []
+
+    for flow in flows.values():
+        duration = max(
+            0.0,
+            flow["last_seen"] - flow["first_seen"]
+        )
+
+        packets = flow["packets"]
+        byte_count = flow["bytes"]
+
+        flow_rows.append({
+            "flow": flow["flow"],
+            "packets": packets,
+            "bytes": byte_count,
+            "duration_seconds": round(duration, 6),
+            "avg_packet_size": round(byte_count / packets, 2) if packets else 0,
+            "packets_per_second": round(packets / duration, 4) if duration > 0 else 0,
+            "bytes_per_second": round(byte_count / duration, 4) if duration > 0 else 0,
+            "tls_packets": flow["tls_packets"],
+            "dns_packets": flow["dns_packets"],
+            "sni": ", ".join(sorted(flow["sni"])),
+            "versions": ", ".join(sorted(flow["versions"])),
+            "ciphers": ", ".join(sorted(flow["ciphers"])),
+        })
+
+    return {
+        "rows": rows,
+        "packets": rows,
+        "flows": flow_rows,
+        "tls_events": tls_events,
+        "certificates": certificates,
+        "dns_queries": list(dict.fromkeys(dns_queries)),
+        "summary": {
+            "packet_count": len(rows),
+            "flow_count": len(flow_rows),
+            "tls_event_count": len(tls_events),
+            "certificate_count": len(certificates),
+            "dns_query_count": len(dns_queries),
+            "total_bytes": sum(row["length"] for row in rows),
+        },
+    }
+
+
+==========================================================================================
+FILE: httpscope/assessment.py
+==========================================================================================
+from datetime import datetime, timedelta, timezone
+import re
+
+
+WEAK_CIPHER_HINTS = (
+    "NULL", "EXPORT", "RC4", "3DES", "DES_", "MD5",
+)
+
+TLS_VERSION_NAMES = {
+    "0x0300": "SSL 3.0",
+    "0x0301": "TLS 1.0",
+    "0x0302": "TLS 1.1",
+    "0x0303": "TLS 1.2",
+    "0x0304": "TLS 1.3",
+    "769": "TLS 1.0",
+    "770": "TLS 1.1",
+    "771": "TLS 1.2",
+    "772": "TLS 1.3",
+}
+
+
+def version_name(value):
+    value = str(value).strip().lower()
+    return TLS_VERSION_NAMES.get(value, value)
+
+
+def _is_grease(value):
+    value = str(value).strip().lower()
+    try:
+        number = int(value, 16) if value.startswith("0x") else int(value)
+    except ValueError:
+        return False
+
+    return (
+        0 <= number <= 0xFFFF
+        and (number >> 8) == (number & 0xFF)
+        and (number & 0x0F) == 0x0A
+    )
+
+
+def _parse_certificate_date(value):
+    if not value:
+        return None
+
+    try:
+        value = str(value).strip()
+        value = re.sub(r"(\.\d{6})\d+", r"\1", value)
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+        if parsed.tzinfo is None:
+            return None
+
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def _get_certificates(data):
+    certificates = list(data.get("certificates") or [])
+
+    if not certificates:
+        for event in data.get("tls_events", []):
+            certificates.extend(event.get("certificates") or [])
+
+    unique = {}
+
+    for cert in certificates:
+        key = (
+            cert.get("frame_number"),
+            cert.get("serial_number"),
+            cert.get("subject"),
+        )
+        unique[key] = cert
+
+    return list(unique.values())
+
+
+def _certificate_chain_observations(certificates):
+    groups = {}
+
+    for cert in certificates:
+        groups.setdefault(cert.get("frame_number"), []).append(cert)
+
+    observations = []
+
+    for frame, chain in groups.items():
+        links = 0
+
+        for current, following in zip(chain, chain[1:]):
+            issuer = current.get("issuer", "").strip()
+            next_subject = following.get("subject", "").strip()
+
+            if issuer and next_subject and issuer == next_subject:
+                links += 1
+
+        observations.append({
+            "frame_number": frame,
+            "certificate_count": len(chain),
+            "matched_links": links,
+            "observed_order": [
+                cert.get("subject", "Unknown subject")
+                for cert in chain
+            ],
+            "terminal_issuer": chain[-1].get("issuer", "") if chain else "",
+        })
+
+    return observations
+
+
+def assess(data, now=None):
+    findings = []
+
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+
+    now = now.astimezone(timezone.utc)
+
+    def add(rule, severity, title, evidence, recommendation,
+            confidence="Observed"):
+        findings.append({
+            "id": rule,
+            "severity": severity,
+            "title": title,
+            "evidence": evidence,
+            "recommendation": recommendation,
+            "confidence": confidence,
+            "source": "Passive packet evidence",
+        })
+
+    tls_events = data.get("tls_events", [])
+    summary = data.get("summary", {})
+
+    versions = set()
+    advertised_versions = set()
+    record_versions = set()
+    legacy_handshake_versions = set()
+    ciphers = set()
+    snis = set()
+    negotiated_version_observed = False
+
+    for event in tls_events:
+        # New parser output: only ServerHello-negotiated versions.
+        if "negotiated_versions" in event:
+            event_negotiated = event.get("negotiated_versions") or []
+            negotiated_version_observed = (
+                negotiated_version_observed or bool(event_negotiated)
+            )
+        else:
+            # Backward compatibility for older parser output and tests.
+            event_negotiated = event.get("versions", [])
+
+        versions.update(
+            version_name(v) for v in event_negotiated
+            if not _is_grease(v)
+        )
+
+        advertised_versions.update(
+            version_name(v) for v in event.get("supported_versions", [])
+            if not _is_grease(v)
+        )
+
+        record_versions.update(
+            version_name(v) for v in event.get("record_versions", [])
+            if not _is_grease(v)
+        )
+
+        legacy_handshake_versions.update(
+            version_name(v)
+            for v in event.get("legacy_handshake_versions", [])
+            if not _is_grease(v)
+        )
+
+        ciphers.update(event.get("ciphers", []))
+
+        if event.get("sni"):
+            snis.add(event["sni"])
+
+    deprecated = {"SSL 3.0", "TLS 1.0", "TLS 1.1"}
+    modern = {"TLS 1.2", "TLS 1.3"}
+
+    old = sorted(versions & deprecated)
+
+    if old:
+        add(
+            "TLS-001",
+            "High",
+            "Deprecated TLS protocol negotiated",
+            ", ".join(old),
+            "Disable obsolete SSL/TLS versions and prefer TLS 1.2 or TLS 1.3.",
+        )
+
+    weak = sorted(
+        cipher for cipher in ciphers
+        if any(hint in cipher.upper() for hint in WEAK_CIPHER_HINTS)
+    )
+
+    if weak:
+        add(
+            "TLS-002",
+            "High",
+            "Potentially weak cipher suite observed",
+            ", ".join(weak),
+            "Review server cipher configuration and disable weak or obsolete suites.",
+        )
+
+    if negotiated_version_observed and versions and not (versions & modern):
+        add(
+            "TLS-003",
+            "Medium",
+            "No modern TLS version negotiated",
+            ", ".join(sorted(versions)),
+            "Configure the endpoint to negotiate TLS 1.2 or TLS 1.3.",
+        )
+
+    if not tls_events:
+        add(
+            "TLS-004",
+            "Info",
+            "No TLS handshake metadata identified",
+            "No TLS-related fields were extracted from this capture.",
+            "Capture the beginning of new HTTPS connections; existing sessions may not include handshakes.",
+        )
+
+    if not snis:
+        add(
+            "TLS-005",
+            "Info",
+            "SNI not observable",
+            "No Server Name Indication value was extracted.",
+            "SNI may be absent, encrypted using ECH, or missed because capture began after connection setup.",
+        )
+
+    certificates = _get_certificates(data)
+
+    if not certificates:
+        add(
+            "PKI-001",
+            "Info",
+            "Certificate details unavailable in passive capture",
+            "No decoded certificate object was extracted. This does not establish that the certificate is invalid.",
+            "Capture a visible certificate handshake or use endpoint-side certificate information. TLS 1.3 commonly encrypts certificate messages.",
+        )
+
+    expiry_window = now + timedelta(days=30)
+
+    for cert in certificates:
+        subject = cert.get("subject") or "Unknown subject"
+        not_before = _parse_certificate_date(cert.get("not_before"))
+        not_after = _parse_certificate_date(cert.get("not_after"))
+
+        if not_before is None or not_after is None:
+            missing = []
+
+            if not_before is None:
+                missing.append("not_before")
+            if not_after is None:
+                missing.append("not_after")
+
+            add(
+                "PKI-004",
+                "Info",
+                "Certificate validity information incomplete",
+                f"{subject}: missing or unparseable {', '.join(missing)}.",
+                "Obtain complete certificate validity fields before drawing conclusions about validity.",
+            )
+            continue
+
+        if not_before > not_after:
+            add(
+                "PKI-004",
+                "Info",
+                "Certificate validity dates inconsistent",
+                f"{subject}: not_before is later than not_after.",
+                "Inspect the decoded certificate and verify its validity fields.",
+            )
+            continue
+
+        if now < not_before:
+            add(
+                "PKI-003",
+                "High",
+                "Certificate is not yet valid",
+                f"{subject}: validity begins {not_before.isoformat()}.",
+                "Verify the system clock and certificate issuance dates.",
+            )
+        elif now > not_after:
+            add(
+                "PKI-002",
+                "High",
+                "Certificate has expired",
+                f"{subject}: expired {not_after.isoformat()}.",
+                "Renew and deploy a currently valid certificate.",
+            )
+        elif not_after <= expiry_window:
+            add(
+                "PKI-005",
+                "Low",
+                "Certificate nearing expiry",
+                f"{subject}: expires {not_after.isoformat()}.",
+                "Plan certificate renewal before its expiry date.",
+            )
+
+        signature = str(cert.get("signature_algorithm") or "").lower()
+
+        if "md5" in signature:
+            add(
+                "PKI-006",
+                "High",
+                "Weak certificate signature algorithm",
+                f"{subject}: {cert.get('signature_algorithm')}.",
+                "Replace certificates using MD5 signatures with modern signature algorithms.",
+            )
+        elif "sha1" in signature:
+            add(
+                "PKI-006",
+                "Medium",
+                "Deprecated certificate signature algorithm",
+                f"{subject}: {cert.get('signature_algorithm')}.",
+                "Replace certificates using SHA-1 signatures with modern signature algorithms.",
+            )
+
+    chain_observations = _certificate_chain_observations(certificates)
+
+    for chain in chain_observations:
+        add(
+            "PKI-007",
+            "Info",
+            "Certificate chain relationships observed",
+            (
+                f"Frame {chain['frame_number']}: "
+                f"{chain['certificate_count']} certificates; "
+                f"{chain['matched_links']} adjacent issuer/subject matches."
+            ),
+            "This is a decoded-name relationship check, not cryptographic chain or trust-store validation.",
+        )
+
+    if summary.get("packet_count", 0) == 0:
+        add(
+            "CAP-001",
+            "High",
+            "Capture contains no packets",
+            "TShark parsed zero packets.",
+            "Verify the capture file, interface, capture permissions and capture duration.",
+        )
+
+    weights = {
+        "Critical": 40,
+        "High": 25,
+        "Medium": 15,
+        "Low": 7,
+        "Info": 0,
+    }
+
+    risk_score = min(
+        100,
+        sum(weights.get(finding["severity"], 0) for finding in findings),
+    )
+
+    if risk_score >= 70:
+        posture = "High Risk"
+    elif risk_score >= 35:
+        posture = "Elevated Risk"
+    elif risk_score > 0:
+        posture = "Needs Review"
+    else:
+        posture = "No configured rule findings"
+
+    return {
+        "risk_score": risk_score,
+        "posture": posture,
+        "findings": findings,
+        "observed": {
+            "tls_versions": sorted(versions),
+            "advertised_tls_versions": sorted(advertised_versions),
+            "record_layer_versions": sorted(record_versions),
+            "legacy_handshake_versions": sorted(legacy_handshake_versions),
+            "cipher_suites": sorted(ciphers),
+            "sni_names": sorted(snis),
+            "certificate_fields_visible": bool(certificates),
+            "certificate_count": len(certificates),
+            "certificate_chains": chain_observations,
+        },
+    }
+
+
+==========================================================================================
+FILE: httpscope/ml.py
+==========================================================================================
+import numpy as np
+import pandas as pd
+import joblib
+from sklearn.ensemble import IsolationForest
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from config import BASELINE_PATH
+
+FEATURES = [
+    "packets", "bytes", "duration_seconds", "avg_packet_size",
+    "packets_per_second", "bytes_per_second", "tls_packets", "dns_packets",
+]
+
+def _matrix(flows):
+    frame = pd.DataFrame(flows)
+    for col in FEATURES:
+        if col not in frame:
+            frame[col] = 0
+    return frame[FEATURES].replace([np.inf, -np.inf], np.nan).fillna(0)
+
+def train_baseline(captures):
+    frames = [_matrix(c["flows"]) for c in captures if c.get("flows")]
+    if not frames:
+        raise ValueError("No flow records found in baseline captures.")
+    X = pd.concat(frames, ignore_index=True)
+    if len(X) < 10:
+        raise ValueError("At least 10 flow records are required to train a baseline.")
+    model = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("detector", IsolationForest(n_estimators=300, contamination="auto", random_state=42)),
+    ])
+    model.fit(X)
+    joblib.dump({"model": model, "features": FEATURES, "training_flows": len(X)}, BASELINE_PATH)
+    return len(X)
+
+def analyze(flows):
+    if len(flows) < 5:
+        return {"status": "insufficient_data", "message": "At least five flows are needed for exploratory anomaly analysis.", "anomalies": []}
+    X = _matrix(flows)
+    if BASELINE_PATH.exists():
+        saved = joblib.load(BASELINE_PATH)
+        model = saved["model"]
+        mode = "trained_baseline"
+        note = f"Compared with a locally trained baseline ({saved.get('training_flows', 'unknown')} flows)."
+    else:
+        model = Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("detector", IsolationForest(n_estimators=200, contamination="auto", random_state=42)),
+        ])
+        model.fit(X)
+        mode = "exploratory_within_capture"
+        note = "No trusted baseline is installed. These are relative outliers within this capture, not proof of malicious behaviour."
+    predictions = model.predict(X)
+    scores = model.decision_function(X)
+    anomalies = []
+    for i, pred in enumerate(predictions):
+        if pred == -1:
+            anomalies.append({
+                "flow": flows[i].get("flow", f"flow-{i}"),
+                "anomaly_score": round(float(-scores[i]), 5),
+                "features": {k: flows[i].get(k, 0) for k in FEATURES},
+                "explanation": "This flow differs from the model's learned traffic profile. Review its volume, duration and packet-rate evidence.",
+            })
+    return {"status": "complete", "mode": mode, "note": note,
+            "flow_count": len(flows), "anomaly_count": len(anomalies), "anomalies": anomalies}
+
+
+==========================================================================================
+FILE: httpscope/capture.py
+==========================================================================================
+import subprocess
+from pathlib import Path
+from datetime import datetime
+from httpscope.tshark import executable, interfaces
+
+def start_capture(interface_line: str, output: Path):
+    # TShark accepts the interface identifier before the first period in `tshark -D` output.
+    interface_id = interface_line.split(".", 1)[0].strip()
+    if not interface_id:
+        raise ValueError("Invalid capture interface.")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [executable(), "-i", interface_id, "-w", str(output), "-F", "pcapng"]
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+def new_capture_path(directory: Path):
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return directory / f"httpscope_capture_{stamp}.pcapng"
+
+
+==========================================================================================
+FILE: httpscope/tshark.py
+==========================================================================================
+import shutil
+import subprocess
+from config import TShARK
+
+def executable():
+    path = shutil.which(TShARK)
+    if not path:
+        raise RuntimeError(
+            "TShark was not found. Install Wireshark/TShark and ensure `tshark` is on PATH, "
+            "or set HTTPSCOPE_TSHARK to its full executable path."
+        )
+    return path
+
+def run(args, timeout=180):
+    cmd = [executable(), *map(str, args)]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"TShark timed out after {timeout} seconds.") from exc
+
+def interfaces():
+    result = run(["-D"], timeout=15)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "Unable to list capture interfaces.")
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+def version():
+    result = run(["--version"], timeout=15)
+    return result.stdout.splitlines()[0] if result.stdout else "TShark version unavailable"
+
+
+==========================================================================================
+FILE: httpscope/report.py
+==========================================================================================
+from io import BytesIO
+from xml.sax.saxutils import escape
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import (
+    SimpleDocTemplate,
+    Paragraph,
+    Spacer,
+    Table,
+    TableStyle,
+    PageBreak,
+)
+
+
+def safe(value):
+    """Convert arbitrary values into safe PDF paragraph text."""
+    if value is None:
+        return "Not observed"
+    if isinstance(value, (list, tuple, set)):
+        return ", ".join(str(item) for item in value) or "None"
+    if isinstance(value, dict):
+        return "; ".join(
+            f"{key}: {value}" for key, value in value.items()
+        )
+    return str(value)
+
+
+def paragraph(value, style):
+    return Paragraph(escape(safe(value)), style)
+
+
+def get_value(data, *keys):
+    if not isinstance(data, dict):
+        return None
+
+    for key in keys:
+        value = data.get(key)
+        if value not in (None, ""):
+            return value
+
+    return None
+
+
+def collect_certificates(tls_events):
+    """Collect and deduplicate certificates attached to TLS events."""
+    certificates = []
+    seen = set()
+
+    for event in tls_events or []:
+        if not isinstance(event, dict):
+            continue
+
+        candidates = event.get("certificates") or []
+
+        if isinstance(candidates, dict):
+            candidates = [candidates]
+
+        for cert in candidates:
+            if not isinstance(cert, dict):
+                continue
+
+            identity = (
+                get_value(cert, "serial_number", "serial", "serialNumber")
+                or get_value(cert, "subject", "subject_name")
+                or repr(cert)
+            )
+
+            if identity not in seen:
+                seen.add(identity)
+                certificates.append(cert)
+
+    return certificates
+
+
+def footer(canvas, doc):
+    canvas.saveState()
+    canvas.setFont("Helvetica", 8)
+    canvas.setFillColor(colors.HexColor("#64748b"))
+    canvas.drawString(
+        16 * mm,
+        10 * mm,
+        "HTTPScope | Passive HTTPS Traffic Assessment",
+    )
+    canvas.drawRightString(
+        A4[0] - 16 * mm,
+        10 * mm,
+        f"Page {doc.page}",
+    )
+    canvas.restoreState()
+
+
+def pdf_report(result):
+    buf = BytesIO()
+
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        rightMargin=16 * mm,
+        leftMargin=16 * mm,
+        topMargin=16 * mm,
+        bottomMargin=18 * mm,
+        title="HTTPScope Security Posture Assessment",
+        author="HTTPScope",
+    )
+
+    styles = getSampleStyleSheet()
+
+    styles.add(ParagraphStyle(
+        name="Section",
+        parent=styles["Heading2"],
+        textColor=colors.HexColor("#172554"),
+        spaceBefore=12,
+        spaceAfter=6,
+    ))
+
+    styles.add(ParagraphStyle(
+        name="SmallBody",
+        parent=styles["BodyText"],
+        fontSize=8,
+        leading=11,
+        spaceAfter=4,
+    ))
+
+    styles.add(ParagraphStyle(
+        name="Cell",
+        parent=styles["BodyText"],
+        fontSize=7,
+        leading=9,
+        wordWrap="CJK",
+    ))
+
+    styles.add(ParagraphStyle(
+        name="CellHeader",
+        parent=styles["BodyText"],
+        fontSize=7,
+        leading=9,
+        textColor=colors.white,
+        alignment=TA_CENTER,
+    ))
+
+    story = []
+
+    summary = result.get("summary") or {}
+    assessment = result.get("assessment") or {}
+    observed = assessment.get("observed") or {}
+    findings = assessment.get("findings") or []
+    ml = result.get("ml") or {}
+    tls_events = result.get("tls_events") or []
+
+    # Title and capture information
+    story.append(Paragraph(
+        "HTTPScope Security Posture Assessment",
+        styles["Title"],
+    ))
+    story.append(Paragraph(
+        "AI-Assisted Security Posture Assessment of HTTPS Traffic",
+        styles["Normal"],
+    ))
+    story.append(Spacer(1, 8))
+
+    metadata = [
+        ["Capture file", safe(result.get("filename", "Unknown"))],
+        ["Packets", safe(summary.get("packet_count", 0))],
+        ["Flows", safe(summary.get("flow_count", 0))],
+        ["TLS events", safe(summary.get("tls_event_count", 0))],
+        ["DNS queries", safe(summary.get("dns_query_count", 0))],
+    ]
+
+    meta_table = Table(
+        [
+            [
+                paragraph(row[0], styles["Cell"]),
+                paragraph(row[1], styles["Cell"]),
+            ]
+            for row in metadata
+        ],
+        colWidths=[40 * mm, 130 * mm],
+    )
+
+    meta_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#e2e8f0")),
+        ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#cbd5e1")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("PADDING", (0, 0), (-1, -1), 6),
+    ]))
+
+    story.append(meta_table)
+
+    # Risk overview
+    story.append(Paragraph("Security Assessment Overview", styles["Section"]))
+
+    risk_score = assessment.get("risk_score", "N/A")
+    posture = assessment.get("posture", "Not available")
+
+    risk_data = [
+        [
+            paragraph("Rule-based risk score", styles["CellHeader"]),
+            paragraph("Observed posture", styles["CellHeader"]),
+        ],
+        [
+            paragraph(f"{risk_score}/100", styles["Heading2"]),
+            paragraph(posture, styles["BodyText"]),
+        ],
+    ]
+
+    risk_table = Table(
+        risk_data,
+        colWidths=[45 * mm, 125 * mm],
+    )
+
+    risk_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#172554")),
+        ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#eff6ff")),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ALIGN", (0, 0), (0, -1), "CENTER"),
+        ("PADDING", (0, 0), (-1, -1), 8),
+    ]))
+
+    story.append(risk_table)
+    story.append(Spacer(1, 6))
+
+    story.append(Paragraph(
+        "The risk score represents configured rule-based findings. "
+        "It is not a complete vulnerability scan or proof of compromise.",
+        styles["SmallBody"],
+    ))
+
+    # Observed metadata
+    story.append(Paragraph("Observed TLS / PKI Metadata", styles["Section"]))
+
+    if observed:
+        observation_rows = [
+            [
+                paragraph("Observation", styles["CellHeader"]),
+                paragraph("Value", styles["CellHeader"]),
+            ]
+        ]
+
+        for key, value in observed.items():
+            observation_rows.append([
+                paragraph(key.replace("_", " ").title(), styles["Cell"]),
+                paragraph(value, styles["Cell"]),
+            ])
+
+        observation_table = Table(
+            observation_rows,
+            colWidths=[48 * mm, 122 * mm],
+            repeatRows=1,
+        )
+
+        observation_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#172554")),
+            ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#cbd5e1")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+             [colors.white, colors.HexColor("#f8fafc")]),
+            ("PADDING", (0, 0), (-1, -1), 5),
+        ]))
+
+        story.append(observation_table)
+    else:
+        story.append(Paragraph(
+            "No observation metadata was available.",
+            styles["SmallBody"],
+        ))
+
+    # Certificate details
+    certificates = collect_certificates(tls_events)
+
+    story.append(Paragraph("Certificate Details", styles["Section"]))
+
+    if certificates:
+        cert_rows = [[
+            paragraph("Field", styles["CellHeader"]),
+            paragraph("Observed value", styles["CellHeader"]),
+        ]]
+
+        fields = [
+            ("Subject", ("subject", "subject_name")),
+            ("Issuer", ("issuer", "issuer_name")),
+            ("Valid from", ("not_before", "notBefore", "valid_from")),
+            ("Valid until", ("not_after", "notAfter", "valid_until")),
+            ("Signature algorithm", (
+                "signature_algorithm", "signature", "signatureAlgorithm"
+            )),
+            ("Public key algorithm", (
+                "public_key_algorithm", "public_key", "key_algorithm"
+            )),
+            ("Serial number", ("serial_number", "serial", "serialNumber")),
+        ]
+
+        for index, cert in enumerate(certificates, start=1):
+            cert_rows.append([
+                paragraph(f"Certificate {index}", styles["Cell"]),
+                paragraph(
+                    get_value(cert, "subject", "subject_name") or
+                    "Certificate details",
+                    styles["Cell"],
+                ),
+            ])
+
+            for label, keys in fields[1:]:
+                value = get_value(cert, *keys)
+                if value is not None:
+                    cert_rows.append([
+                        paragraph(label, styles["Cell"]),
+                        paragraph(value, styles["Cell"]),
+                    ])
+
+        cert_table = Table(
+            cert_rows,
+            colWidths=[48 * mm, 122 * mm],
+            repeatRows=1,
+        )
+
+        cert_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#172554")),
+            ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#cbd5e1")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+             [colors.white, colors.HexColor("#f8fafc")]),
+            ("PADDING", (0, 0), (-1, -1), 5),
+        ]))
+
+        story.append(cert_table)
+    else:
+        story.append(Paragraph(
+            "No certificate details were visible in the captured TLS traffic. "
+            "This can occur when certificate messages are encrypted or absent "
+            "from the capture.",
+            styles["SmallBody"],
+        ))
+
+    # Findings and recommendations
+    story.append(Paragraph("Security Findings and Recommendations", styles["Section"]))
+
+    if findings:
+        finding_rows = [[
+            paragraph("ID", styles["CellHeader"]),
+            paragraph("Severity", styles["CellHeader"]),
+            paragraph("Finding and evidence", styles["CellHeader"]),
+            paragraph("Recommendation", styles["CellHeader"]),
+        ]]
+
+        for finding in findings:
+            finding_text = (
+                f"<b>{escape(safe(finding.get('title', 'Untitled finding')))}</b>"
+                f"<br/><br/><b>Evidence:</b> "
+                f"{escape(safe(finding.get('evidence', 'Not provided')))}"
+                f"<br/><br/><b>Confidence:</b> "
+                f"{escape(safe(finding.get('confidence', 'Not provided')))}"
+                f"<br/><b>Source:</b> "
+                f"{escape(safe(finding.get('source', 'Not provided')))}"
+            )
+
+            finding_rows.append([
+                paragraph(finding.get("id", "N/A"), styles["Cell"]),
+                paragraph(finding.get("severity", "N/A"), styles["Cell"]),
+                Paragraph(finding_text, styles["Cell"]),
+                paragraph(
+                    finding.get("recommendation", "No recommendation provided"),
+                    styles["Cell"],
+                ),
+            ])
+
+        findings_table = Table(
+            finding_rows,
+            colWidths=[15 * mm, 20 * mm, 72 * mm, 63 * mm],
+            repeatRows=1,
+        )
+
+        findings_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#172554")),
+            ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#cbd5e1")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+             [colors.white, colors.HexColor("#f8fafc")]),
+            ("PADDING", (0, 0), (-1, -1), 5),
+        ]))
+
+        story.append(findings_table)
+    else:
+        story.append(Paragraph(
+            "No configured rule findings were triggered. "
+            "This does not establish that the traffic or destination is secure.",
+            styles["SmallBody"],
+        ))
+
+    # AI / behavioural analysis
+    story.append(Paragraph("AI / Behavioural Analysis", styles["Section"]))
+
+    ml_note = ml.get(
+        "note",
+        ml.get("message", "Machine-learning analysis was not available."),
+    )
+
+    story.append(paragraph(ml_note, styles["SmallBody"]))
+
+    if ml.get("status") == "complete":
+        story.append(Paragraph(
+            f"Flagged anomalous flows: {safe(ml.get('anomaly_count', 0))}",
+            styles["SmallBody"],
+        ))
+
+    # Limitations
+    story.append(Paragraph("Assessment Scope and Limitations", styles["Section"]))
+
+    limitations = [
+        "HTTPScope performs passive analysis of captured network traffic.",
+        "Application payloads are not decrypted or inspected.",
+        "Only metadata visible in the supplied capture can be assessed.",
+        "Missing TLS or certificate fields mean not observed, not automatically insecure.",
+        "Certificate issuer/subject relationships do not independently prove "
+        "certificate trust-chain validity.",
+        "An anomaly or rule finding is an indicator for investigation, not proof "
+        "of an attack.",
+        "The risk score reflects configured assessment rules and should not be "
+        "treated as a complete security rating.",
+    ]
+
+    for item in limitations:
+        story.append(Paragraph(
+            f"• {escape(item)}",
+            styles["SmallBody"],
+        ))
+
+    doc.build(
+        story,
+        onFirstPage=footer,
+        onLaterPages=footer,
+    )
+
+    return buf.getvalue()
+
+
+==========================================================================================
+FILE: requirements.txt
+==========================================================================================
+streamlit>=1.40,<2
+pandas>=2.1
+numpy>=1.26
+scikit-learn>=1.4
+joblib>=1.3
+reportlab==4.2.5
+
+
+==========================================================================================
+FILE: tests/test_assessment.py
+==========================================================================================
+from httpscope.assessment import assess
+
+def test_deprecated_tls_is_flagged():
+    data = {"tls_events":[{"versions":["0x0301"],"ciphers":[],"sni":"example.test","certificate_fields":[]}],
+            "summary":{"packet_count":1,"flow_count":1,"tls_event_count":1,"dns_query_count":0,"total_bytes":100}}
+    result = assess(data)
+    assert any(f["id"] == "TLS-001" for f in result["findings"])
+
+def test_empty_capture_finding():
+    data = {"tls_events":[],"summary":{"packet_count":0,"flow_count":0,"tls_event_count":0,"dns_query_count":0,"total_bytes":0}}
+    result = assess(data)
+    assert any(f["id"] == "CAP-001" for f in result["findings"])
+
+
+==========================================================================================
+FILE: tests/test_ml.py
+==========================================================================================
+from httpscope.ml import analyze
+
+def test_ml_handles_small_capture():
+    result = analyze([{"flow":"a","packets":1}])
+    assert result["status"] == "insufficient_data"
