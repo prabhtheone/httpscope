@@ -6,3 +6,9 @@ captures/*
 reports/*
 models/*.joblib
 .DS_Store
+
+# Local development backups
+*.bak
+*.backup-*
+*.before_*
+httpscope_source_snapshot.txt
