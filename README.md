@@ -8,7 +8,7 @@ HTTPScope analyzes PCAP/PCAPNG files and authorized local captures to assess obs
 
 # THE MACHINE-LEARNING ENGINE POWERING SECUREHTTPSCOPE
 
-The machine-learning implementation integrated into the companion SecureHTTPScope application is maintained in this repository.
+The machine-learning implementation in this repository is **used by the full SecureHTTPScope Android application**. It is not just a separate experiment or a standalone demo: this is the ML engine integrated into the Android project to analyze network-traffic metadata and detect unusual traffic patterns.
 
 **[OPEN THE ML ENGINE SOURCE — `httpscope/ml.py`](https://github.com/prabhtheone/httpscope/blob/main/httpscope/ml.py)**
 
@@ -64,13 +64,13 @@ Missing feature columns are supplied with zero values; non-numeric and infinite 
 
 **INTEGRATION PROJECT — BUILT BY HARSHMER SINGH KHERA**
 
-The companion SecureHTTPScope application and its integration work are maintained by **Harshmer Singh Khera**.
+The companion project is the **full SecureHTTPScope Android application**, built by **Harshmer Singh Khera**. The Android application uses the Isolation Forest ML implementation in this repository as its machine-learning anomaly-detection engine.
 
 **[OPEN THE COMPANION SECUREHTTPSCOPE PROJECT](https://github.com/harsimrats-khehra/SecureHTTPScope_0.1)**
 
 > **REPOSITORY VISIBILITY:** The companion project is currently private. This link is provided for project attribution and reference. Public access is expected to be enabled later by its owner.
 
-This repository contains the referenced ML implementation. The companion application consumes this machine-learning functionality. Changes to the feature order, model artifact structure, function interfaces or inference response fields must therefore be coordinated and compatibility-tested before integration.
+**INTEGRATION STATEMENT:** The ML model documented above is used in the full SecureHTTPScope Android application. This repository contains the ML implementation; Harshmer's companion repository contains the Android application that integrates and uses it. The two repositories are separate parts of the same project. Changes to the feature order, model artifact structure, function interfaces or inference response fields must therefore be coordinated and compatibility-tested before integration.
 
 ---
 
