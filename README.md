@@ -64,7 +64,7 @@ Missing feature columns are supplied with zero values; non-numeric and infinite 
 
 **INTEGRATION PROJECT — BUILT BY HARSHMER SINGH KHERA**
 
-The companion project is the **full SecureHTTPScope Android application**, built by **Harshmer Singh Khera**. The Android application uses the Isolation Forest ML implementation in this repository as its machine-learning anomaly-detection engine.
+The companion project is the **full SecureHTTPScope Android application**, built by MY TEAM MEMBER **Harsimrat Singh Khehra**. The Android application uses the Isolation Forest ML implementation in this repository as its machine-learning anomaly-detection engine.
 
 **[OPEN THE COMPANION SECUREHTTPSCOPE PROJECT](https://github.com/harsimrats-khehra/SecureHTTPScope_0.1)**
 
