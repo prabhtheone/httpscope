@@ -1,78 +1,143 @@
-# HTTPScope
+# SECUREHTTPSCOPE — AI-POWERED HTTPS TRAFFIC INTELLIGENCE
 
-# **THE ML ENGINE POWERING SECUREHTTPSCOPE**
+**A PASSIVE NETWORK-SECURITY ANALYSIS PLATFORM WITH MACHINE-LEARNING-DRIVEN ANOMALY DETECTION**
 
-**The machine-learning engine integrated into the SecureHTTPScope application is maintained in this repository.** It provides flow-level anomaly detection using an Isolation Forest model and an 11-feature traffic representation.
-
-**INTEGRATION PROJECT — BUILT BY HARSHMER SINGH KHERA**
-
-The application integration and project work are maintained by **Harshmer Singh Khera** in the following repository:
-
-**[SecureHTTPScope_0.1 — Harshmer Singh Khera](https://github.com/harsimrats-khehra/SecureHTTPScope_0.1)**
-
-> **Repository visibility:** The integration repository is currently private. The link is included for project attribution and will be accessible publicly when its owner makes it public.
+HTTPScope analyzes PCAP/PCAPNG files and authorized local captures to assess observable HTTPS/TLS security posture and identify statistically unusual traffic patterns. It does **not** decrypt HTTPS payloads or perform active attacks.
 
 ---
 
-## Project Overview
+# THE MACHINE-LEARNING ENGINE POWERING SECUREHTTPSCOPE
 
-HTTPScope passively analyzes PCAP/PCAPNG files and authorized local captures. It does not decrypt HTTPS payloads or perform active attacks.
+The machine-learning implementation integrated into the companion SecureHTTPScope application is maintained in this repository.
 
-## Machine-Learning Capabilities
+**[OPEN THE ML ENGINE SOURCE — `httpscope/ml.py`](https://github.com/prabhtheone/httpscope/blob/main/httpscope/ml.py)**
 
-- **Isolation Forest anomaly detection** for identifying unusual flow-level traffic patterns.
-- **11-dimensional feature input** covering packet and byte volume, duration, traffic rates, TLS/DNS activity, TCP retransmissions/resets, and TLS alerts.
-- **Baseline training** from representative known-good traffic captures.
-- **Exploratory analysis** when a compatible trained baseline is unavailable.
-- **Anomaly explanations** using observed feature ranges alongside model scores.
+The implementation uses **Isolation Forest**, an unsupervised anomaly-detection algorithm, inside a Scikit-learn pipeline. It processes network-flow metadata and identifies flows that differ from learned or capture-local statistical patterns.
 
-**Important:** An anomaly score is a statistical signal, not an attack probability, calibrated risk score, or proof of malicious activity.
+## MODEL SPECIFICATION
 
-## Requirements
+| Component | Implementation |
+|---|---|
+| Algorithm | Isolation Forest |
+| Learning approach | Unsupervised anomaly detection |
+| Estimators | 300 |
+| Contamination | `auto` |
+| Random state | 42 |
+| Preprocessing | Median imputation |
+| Model pipeline | Scikit-learn Pipeline |
+| Serialization | Joblib |
+| Minimum training data | 10 flow records |
+| Minimum analysis batch | 5 flows |
 
-- macOS, Linux, or Windows
+## ELEVEN-DIMENSIONAL TRAFFIC FEATURE VECTOR
+
+The model uses **11 numerical traffic features**:
+
+1. `packets`
+2. `bytes`
+3. `duration_seconds`
+4. `avg_packet_size`
+5. `packets_per_second`
+6. `bytes_per_second`
+7. `tls_packets`
+8. `dns_packets`
+9. `tcp_retransmissions`
+10. `tcp_resets`
+11. `tls_alert_count`
+
+Missing feature columns are supplied with zero values; non-numeric and infinite values are normalized before inference. **The feature names and their order form part of the model contract** and must remain consistent during training and inference.
+
+## TRAINING, INFERENCE & ANOMALY EXPLANATION
+
+- **Baseline training:** representative flow records are assembled and used to fit the Isolation Forest pipeline.
+- **Baseline persistence:** the trained pipeline, feature schema, training-flow count and reference statistics are stored in a local Joblib artifact.
+- **Inference:** incoming flow records are transformed using the same 11-feature schema and passed to the compatible trained model.
+- **Anomaly scoring:** the implementation reports the negative Isolation Forest decision-function value. A higher returned score indicates a more anomalous result; it is **not** an attack probability or calibrated security-risk score.
+- **Explainability support:** detected outliers include feature values and deviations outside observed reference ranges where available.
+- **Fallback behaviour:** if no compatible baseline exists, exploratory within-capture analysis can be performed and is explicitly identified as exploratory.
+
+> **SECURITY INTERPRETATION:** An anomaly is a statistical signal that requires investigation. It is not, by itself, proof of malicious activity or system compromise.
+
+---
+
+# COMPANION APPLICATION & PROJECT OWNERSHIP
+
+**INTEGRATION PROJECT — BUILT BY HARSHMER SINGH KHERA**
+
+The companion SecureHTTPScope application and its integration work are maintained by **Harshmer Singh Khera**.
+
+**[OPEN THE COMPANION SECUREHTTPSCOPE PROJECT](https://github.com/harsimrats-khehra/SecureHTTPScope_0.1)**
+
+> **REPOSITORY VISIBILITY:** The companion project is currently private. This link is provided for project attribution and reference. Public access is expected to be enabled later by its owner.
+
+This repository contains the referenced ML implementation. The companion application consumes this machine-learning functionality. Changes to the feature order, model artifact structure, function interfaces or inference response fields must therefore be coordinated and compatibility-tested before integration.
+
+---
+
+## REQUIREMENTS
+
+- macOS, Linux or Windows
 - Python 3.10+
 - Wireshark/TShark installed and available as `tshark` on PATH
-- On macOS, install Wireshark with `brew install --cask wireshark` or install the official Wireshark package.
+- Python dependencies listed in `requirements.txt`
 
-## Install
+On macOS, install Wireshark with:
 
 ```bash
+brew install --cask wireshark
+```
+
+## INSTALLATION
+
+```bash
+git clone https://github.com/prabhtheone/httpscope.git
 cd httpscope
+
 python3 -m venv .venv
 source .venv/bin/activate
+
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-## Run
+## RUN THE APPLICATION
 
 ```bash
 source .venv/bin/activate
 streamlit run app.py
 ```
 
-## Live Capture
+## TRAIN A LOCAL ML BASELINE
 
-Choose an interface in the sidebar and press Start capture. Capture only traffic on networks/devices you own or are authorized to monitor. Stop capture to analyze the resulting PCAPNG.
+Upload representative, known-good PCAP/PCAPNG captures through the dashboard and use the baseline-training workflow. The generated model artifact is stored locally under `models/`.
 
-On macOS/Linux, packet capture may require elevated capture permissions. Prefer configuring Wireshark's supported capture permissions rather than running the entire dashboard as root.
+Use captures representative of the environment you intend to monitor. Baseline quality depends on the quality and provenance of the training data.
 
-## AI Baseline
+## TESTING
 
-Upload one or more representative, known-good PCAP/PCAPNG files in the sidebar and train a baseline. The baseline is stored locally in `models/`. Use captures from the environment you intend to monitor. The model reports statistical deviations; it does not prove malicious activity.
+Run the available automated tests with:
 
-Without a trained baseline, HTTPScope can run an exploratory within-capture outlier analysis when there are enough flows. Such results are explicitly marked as exploratory.
+```bash
+pytest -q
+```
 
-## What Can and Cannot Be Observed
+Test results should be reported from the current checkout and environment; no fixed pass count is claimed in this README.
 
-- TLS 1.2 handshakes and some certificate details may be visible in a passive capture.
-- TLS 1.3 encrypts most handshake messages after ServerHello. Certificate details may not be visible without session secrets.
-- QUIC uses TLS 1.3; some metadata is observable, but not all handshake details.
-- A passive PCAP cannot independently validate a certificate against current trust stores, revocation services, or server configuration.
-- SNI may be absent due to Encrypted ClientHello (ECH), capture timing, or protocol visibility.
-- Packet metadata and anomaly scores are evidence for investigation, not proof of compromise.
+## SECURITY VISIBILITY & LIMITATIONS
 
-## Reports
+- TLS 1.2 handshake metadata and some certificate details may be visible in passive captures.
+- TLS 1.3 encrypts most handshake messages after ServerHello; certificate details may not be visible without session secrets.
+- QUIC uses TLS 1.3. Some metadata is observable, but not every handshake detail is available to a passive observer.
+- A passive PCAP cannot independently validate certificates against current trust stores, revocation services or live server configuration.
+- SNI may be absent because of Encrypted ClientHello (ECH), capture timing or protocol visibility.
+- Packet metadata and anomaly scores are investigative evidence, not proof of compromise.
 
-Export JSON, CSV, and PDF assessment summaries from the dashboard.
+## REPORTING
+
+The dashboard supports exporting assessment summaries in JSON, CSV and PDF formats.
+
+---
+
+**SECUREHTTPSCOPE — OBSERVE. ANALYZE. DETECT. INVESTIGATE.**
+
+Repository: [github.com/prabhtheone/httpscope](https://github.com/prabhtheone/httpscope)
